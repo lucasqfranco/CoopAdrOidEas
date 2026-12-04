@@ -492,6 +492,11 @@ struct GtaSaNativeSymbols {
     using FnCPadGetWeapon = uint8_t (*)(void* selfPad, void* ped, bool bCheckWeapon);
     using FnCCameraSetNewPlayerWeaponMode = void (*)(void* selfCamera, int16_t mode, int16_t maxZoom, int16_t minZoom);
     using FnCTaskSimpleGangDriveByPed = void (*)(void* selfTask, void* ped);
+    using FnCWeaponFire = bool (*)(void* selfWeapon, void* firingEntity, CVector* origin, CVector* effectOrigin, void* targetEntity, CVector* targetPos, CVector* altPos);
+    using FnCPedDoGunFlash = void (*)(void* selfPed, int durationMs, bool bLeftHand);
+    using FnCPedGetBonePosition = void (*)(void* selfPed, CVector& outPos, uint32_t boneId, bool bDynamic);
+    using FnCCameraFind3rdPersonCamTargetVector = void (*)(void* selfCamera, float dist, CVector gunMuzzlePos, CVector& outSourceCamPos, CVector& outTargetDir);
+    using FnIsWideScreen = bool (*)();
 
     FnCStreamingRequestSpecialChar cstreamingRequestSpecialCharFn = nullptr;
     FnCStreamingHasSpecialCharLoaded cstreamingHasSpecialCharLoadedFn = nullptr;
@@ -522,6 +527,12 @@ struct GtaSaNativeSymbols {
     FnCCameraSetNewPlayerWeaponMode ccameraSetNewPlayerWeaponModeFn = nullptr;
     FnCTaskSimpleGangDriveByPed ctaskSimpleGangDriveByFireGunFn = nullptr;
     FnCTaskSimpleGangDriveByPed ctaskSimpleGangDriveByAimGunFn = nullptr;
+    FnCWeaponFire cweaponFireFn = nullptr;
+    FnCPedDoGunFlash cpedDoGunFlashFn = nullptr;
+    FnCPedGetBonePosition cpedGetBonePositionFn = nullptr;
+    FnCCameraFind3rdPersonCamTargetVector ccameraFind3rdPersonCamTargetVectorFn = nullptr;
+    FnIsWideScreen isWideScreenFn = nullptr;
+    int32_t* cgameCurrArea = nullptr;               // _ZN5CGame8currAreaE
     void* theCamera = nullptr;                      // TheCamera
     int32_t* scriptParams = nullptr;                // ScriptParams
     void* canimManagerAssocGroups = nullptr;        // _ZN12CAnimManager19ms_aAnimAssocGroupsE
@@ -672,6 +683,12 @@ struct GtaSaNativeSymbols {
         ccameraSetNewPlayerWeaponModeFn = reinterpret_cast<FnCCameraSetNewPlayerWeaponMode>(dlsym(libHandle, "_ZN7CCamera22SetNewPlayerWeaponModeEsss"));
         ctaskSimpleGangDriveByFireGunFn = reinterpret_cast<FnCTaskSimpleGangDriveByPed>(dlsym(libHandle, "_ZN22CTaskSimpleGangDriveBy7FireGunEP4CPed"));
         ctaskSimpleGangDriveByAimGunFn = reinterpret_cast<FnCTaskSimpleGangDriveByPed>(dlsym(libHandle, "_ZN22CTaskSimpleGangDriveBy6AimGunEP4CPed"));
+        cweaponFireFn = reinterpret_cast<FnCWeaponFire>(dlsym(libHandle, "_ZN7CWeapon4FireEP7CEntityP7CVectorS3_S1_S3_S3_"));
+        cpedDoGunFlashFn = reinterpret_cast<FnCPedDoGunFlash>(dlsym(libHandle, "_ZN4CPed10DoGunFlashEib"));
+        cpedGetBonePositionFn = reinterpret_cast<FnCPedGetBonePosition>(dlsym(libHandle, "_ZN4CPed15GetBonePositionER5RwV3djb"));
+        ccameraFind3rdPersonCamTargetVectorFn = reinterpret_cast<FnCCameraFind3rdPersonCamTargetVector>(dlsym(libHandle, "_ZN7CCamera28Find3rdPersonCamTargetVectorEf7CVectorRS0_S1_"));
+        isWideScreenFn = reinterpret_cast<FnIsWideScreen>(dlsym(libHandle, "_Z12IsWideScreenv"));
+        cgameCurrArea = reinterpret_cast<int32_t*>(dlsym(libHandle, "_ZN5CGame8currAreaE"));
         theCamera = dlsym(libHandle, "TheCamera");
         scriptParams = reinterpret_cast<int32_t*>(dlsym(libHandle, "ScriptParams"));
         canimManagerAssocGroups = dlsym(libHandle, "_ZN12CAnimManager19ms_aAnimAssocGroupsE");
@@ -1964,14 +1981,18 @@ public:
             me.isAiming = ((combatFlags & 0x02u) != 0) ? 1u : 0u;
         }
 
-        // Detectar si una cinemática in-engine guionada por misión controla la cámara (MODE_FIXED = 14, ej. salida en auto de "Big Smoke")
-        bool isScriptedCutsceneCam = false;
+        // Detectar si una cinemática in-engine guionada por misión controla la cámara:
+        // En libGTASA.so arm64 v2.10: TheCamera+0x42 = m_bWideScreenOn (SWITCH_WIDESCREEN 1), _Z12IsWideScreenv, y MODE_FIXED = 15 (eCamMode.h)
+        bool isScriptedCutsceneCam = (gtaSymbols_.isWideScreenFn && gtaSymbols_.isWideScreenFn());
         if (gtaSymbols_.theCamera != nullptr) {
             uintptr_t camBase = reinterpret_cast<uintptr_t>(gtaSymbols_.theCamera);
+            if (*reinterpret_cast<uint8_t*>(camBase + 0x42) != 0) {
+                isScriptedCutsceneCam = true;
+            }
             uint8_t activeCamIdx = *reinterpret_cast<uint8_t*>(camBase + 0x5f);
             if (activeCamIdx < 3) {
                 uint16_t curCamMode = *reinterpret_cast<uint16_t*>(camBase + static_cast<size_t>(activeCamIdx) * 0x228 + 0x186);
-                if (curCamMode == 14 /*MODE_FIXED*/) {
+                if (curCamMode == 15 /*MODE_FIXED*/) {
                     isScriptedCutsceneCam = true;
                 }
             }
@@ -2240,13 +2261,13 @@ public:
             // No interferir en vehículos RC (Supply Lines, Air Raid, New Model Army) ni en cámaras guionadas/sobre raíles (Just Business, Reuniting the Families)
             bool isRcVehicleModel = (me.vehicleModelId == 441 || me.vehicleModelId == 464 || me.vehicleModelId == 465 ||
                                      me.vehicleModelId == 501 || me.vehicleModelId == 564 || me.vehicleModelId == 594);
-            bool isScriptedRailCam = false;
+            bool isScriptedRailCam = isScriptedCutsceneCam;
             if (gtaSymbols_.theCamera != nullptr) {
                 uintptr_t camBase = reinterpret_cast<uintptr_t>(gtaSymbols_.theCamera);
                 uint8_t activeCamIdx = *reinterpret_cast<uint8_t*>(camBase + 0x5f);
                 if (activeCamIdx < 3) {
                     uint16_t curCamMode = *reinterpret_cast<uint16_t*>(camBase + static_cast<size_t>(activeCamIdx) * 0x228 + 0x186);
-                    if (curCamMode == 14 /*MODE_FIXED*/ || curCamMode == 15 /*MODE_1STPERSON*/ ||
+                    if (curCamMode == 7 /*MODE_1STPERSON*/ || curCamMode == 15 /*MODE_FIXED*/ ||
                         curCamMode == 55 /*MODE_AIMWEAPON_FROMCAR*/) {
                         isScriptedRailCam = true;
                     }
@@ -2347,27 +2368,47 @@ public:
 
                         void* secAttackTask = *reinterpret_cast<void**>(localIntel + 0x30); // m_aSecondaryTasks[0] = TASK_SECONDARY_ATTACK
                         if (wantLeanOut) {
-                            // Calcular punto de mira 35m al frente de la cámara activa (TheCamera + m_nActiveCam*0x228 + 0x2e0)
+                            CVector muzzlePos{myPos.x, myPos.y, myPos.z + 0.65f};
+                            if (gtaSymbols_.cpedGetBonePositionFn && *reinterpret_cast<void**>(localPedAddr + 0x20) != nullptr) {
+                                CVector handPos{0.0f, 0.0f, 0.0f};
+                                gtaSymbols_.cpedGetBonePositionFn(localPed, handPos, 24 /*BONE_R_HAND*/, false);
+                                if (std::isfinite(handPos.x) && std::fabs(handPos.x) > 0.1f) {
+                                    muzzlePos = handPos;
+                                }
+                            }
                             CVector aimPoint{
-                                myPos.x - std::sin(myHeading) * 35.0f,
-                                myPos.y + std::cos(myHeading) * 35.0f,
-                                myPos.z + 0.5f
+                                muzzlePos.x - std::sin(myHeading) * 60.0f,
+                                muzzlePos.y + std::cos(myHeading) * 60.0f,
+                                muzzlePos.z
                             };
                             float aimHeading = myHeading;
                             if (gtaSymbols_.theCamera != nullptr) {
-                                uintptr_t camBase = reinterpret_cast<uintptr_t>(gtaSymbols_.theCamera);
-                                uint8_t activeCamIdx = *reinterpret_cast<uint8_t*>(camBase + 0x5f);
-                                if (activeCamIdx < 3) {
-                                    uintptr_t activeCam = camBase + static_cast<size_t>(activeCamIdx) * 0x228;
-                                    float fx = *reinterpret_cast<float*>(activeCam + 0x2e0);
-                                    float fy = *reinterpret_cast<float*>(activeCam + 0x2e4);
-                                    float fz = *reinterpret_cast<float*>(activeCam + 0x2e8);
-                                    float fLenSq = fx * fx + fy * fy + fz * fz;
-                                    if (std::isfinite(fLenSq) && fLenSq > 0.1f && fLenSq < 4.0f) {
-                                        aimPoint.x = myPos.x + fx * 35.0f;
-                                        aimPoint.y = myPos.y + fy * 35.0f;
-                                        aimPoint.z = myPos.z + 0.5f + fz * 35.0f;
-                                        aimHeading = std::atan2(-fx, fy);
+                                if (gtaSymbols_.ccameraFind3rdPersonCamTargetVectorFn) {
+                                    CVector camSrc{0.0f, 0.0f, 0.0f};
+                                    CVector camDir{0.0f, 1.0f, 0.0f};
+                                    gtaSymbols_.ccameraFind3rdPersonCamTargetVectorFn(gtaSymbols_.theCamera, 65.0f, muzzlePos, camSrc, camDir);
+                                    float dirLenSq = camDir.x * camDir.x + camDir.y * camDir.y + camDir.z * camDir.z;
+                                    if (std::isfinite(dirLenSq) && dirLenSq > 0.05f) {
+                                        aimPoint.x = camSrc.x + camDir.x * 65.0f;
+                                        aimPoint.y = camSrc.y + camDir.y * 65.0f;
+                                        aimPoint.z = camSrc.z + camDir.z * 65.0f;
+                                        aimHeading = std::atan2(-(aimPoint.x - muzzlePos.x), aimPoint.y - muzzlePos.y);
+                                    }
+                                } else {
+                                    uintptr_t camBase = reinterpret_cast<uintptr_t>(gtaSymbols_.theCamera);
+                                    uint8_t activeCamIdx = *reinterpret_cast<uint8_t*>(camBase + 0x5f);
+                                    if (activeCamIdx < 3) {
+                                        uintptr_t activeCam = camBase + static_cast<size_t>(activeCamIdx) * 0x228;
+                                        float fx = *reinterpret_cast<float*>(activeCam + 0x2e0);
+                                        float fy = *reinterpret_cast<float*>(activeCam + 0x2e4);
+                                        float fz = *reinterpret_cast<float*>(activeCam + 0x2e8);
+                                        float fLenSq = fx * fx + fy * fy + fz * fz;
+                                        if (std::isfinite(fLenSq) && fLenSq > 0.1f && fLenSq < 4.0f) {
+                                            aimPoint.x = muzzlePos.x + fx * 60.0f;
+                                            aimPoint.y = muzzlePos.y + fy * 60.0f;
+                                            aimPoint.z = muzzlePos.z + fz * 60.0f;
+                                            aimHeading = std::atan2(-fx, fy);
+                                        }
                                     }
                                 }
                             }
@@ -2378,8 +2419,6 @@ public:
                                 void* dbTask = gtaSymbols_.ctaskOperatorNewFn(0x60);
                                 if (dbTask) {
                                     bool seatRHS = (me.seatIndex == 1 || me.seatIndex == 3);
-                                    // Dejar que CTaskSimpleGangDriveBy::ProcessPed ejecute AimGun y FireGun de forma nativa y segura
-                                    // (jamás invocar AimGun manualmente cuando m_pAnim aún es nullptr -> SIGSEGV +0x44)
                                     gtaSymbols_.ctaskSimpleGangDriveByCtorFn(dbTask, nullptr, &aimPoint, 1000.0f, 100, 4, seatRHS);
                                     gtaSymbols_.ctaskManagerSetTaskSecondaryFn(reinterpret_cast<void*>(localIntel + 0x08), dbTask, 0);
                                     secAttackTask = *reinterpret_cast<void**>(localIntel + 0x30);
@@ -2390,10 +2429,44 @@ public:
                             if (secAttackTask != nullptr) {
                                 uintptr_t dbAddr = reinterpret_cast<uintptr_t>(secAttackTask);
                                 *reinterpret_cast<CVector*>(dbAddr + 0x50) = aimPoint;
+                                *reinterpret_cast<uint8_t*>(dbAddr + 0x13) = 1; // m_bCanFire
+                                *reinterpret_cast<uint8_t*>(dbAddr + 0x14) = 1; // m_bTargetInRange
+                                // SOLO invocar AimGun cuando m_pAnim (+0x38) != nullptr (verificado en 0x5e9958)
+                                // y fijar temporalmente m_nPedType (+0x720) = 6 para que apunte hacia m_vecTargetCoors sin exigir camMode 55
+                                if (*reinterpret_cast<void**>(dbAddr + 0x38) != nullptr && gtaSymbols_.ctaskSimpleGangDriveByAimGunFn) {
+                                    int32_t savedPedType = *reinterpret_cast<int32_t*>(localPedAddr + 0x720);
+                                    *reinterpret_cast<int32_t*>(localPedAddr + 0x720) = 6;
+                                    gtaSymbols_.ctaskSimpleGangDriveByAimGunFn(secAttackTask, localPed);
+                                    *reinterpret_cast<int32_t*>(localPedAddr + 0x720) = savedPedType;
+                                }
                                 if (manualFirePressed) {
                                     if (*reinterpret_cast<int8_t*>(dbAddr + 0x17) <= 2) {
                                         *reinterpret_cast<int8_t*>(dbAddr + 0x17) = 2;
                                         *reinterpret_cast<int16_t*>(dbAddr + 0x1e) = 0;
+                                    }
+                                    // Disparar proyectiles reales con CWeapon::Fire (0x700c64) + CPed::DoGunFlash (0x59bcb0)
+                                    // ya que CTaskSimpleGangDriveBy::FireGun (0x5e9264) aborta si IsPlayer() && camMode != 55/49
+                                    int64_t fireInterval = (me.weaponId == 28 || me.weaponId == 29 || me.weaponId == 32) ? 4 : 9;
+                                    if (gtaSymbols_.cweaponFireFn && (tickCount - lastPassengerShotTick_) >= fireInterval) {
+                                        uint8_t activeSlot = *reinterpret_cast<uint8_t*>(localPedAddr + 0x8dc);
+                                        if (activeSlot < 13) {
+                                            uintptr_t activeWepAddr = localPedAddr + 0x730 + static_cast<size_t>(activeSlot) * 0x20;
+                                            if (*reinterpret_cast<uint32_t*>(activeWepAddr + 0x08) == 0 &&
+                                                *reinterpret_cast<uint32_t*>(activeWepAddr + 0x0c) > 0) {
+                                                uint32_t refill = std::min<uint32_t>(30u, *reinterpret_cast<uint32_t*>(activeWepAddr + 0x0c));
+                                                *reinterpret_cast<uint32_t*>(activeWepAddr + 0x08) = refill;
+                                            }
+                                            *reinterpret_cast<uint32_t*>(activeWepAddr + 0x04) = 0; // WEAPONSTATE_READY
+                                            CVector effPos = muzzlePos;
+                                            gtaSymbols_.cweaponFireFn(
+                                                reinterpret_cast<void*>(activeWepAddr),
+                                                localPed, &muzzlePos, &effPos, nullptr, &aimPoint, nullptr
+                                            );
+                                            if (gtaSymbols_.cpedDoGunFlashFn) {
+                                                gtaSymbols_.cpedDoGunFlashFn(localPed, 200, false);
+                                            }
+                                            lastPassengerShotTick_ = tickCount;
+                                        }
                                     }
                                     pendingWeaponFireBroadcast_.store(true, std::memory_order_relaxed);
                                 }
@@ -2776,8 +2849,14 @@ public:
             if (gtaSymbols_.oldWeatherType) worldState_.oldWeather = *gtaSymbols_.oldWeatherType;
             if (gtaSymbols_.newWeatherType) worldState_.newWeather = *gtaSymbols_.newWeatherType;
 
-            // Escanear CPools::ms_pPedPool y CPools::ms_pVehiclePool en cada frame con histéresis de slot para evitar parpadeos
-            {
+            // Pausar escaneo de tráfico/peatones durante cinemáticas in-engine widescreen (ej. Perennial de Big Smoke)
+            // para no replicar ni spawnear autos extra encima de la cinemática
+            if (isScriptedCutsceneCam) {
+                worldState_.numPeds = 0;
+                worldState_.numVehicles = 0;
+                for (int k = 0; k < kMaxSyncedWorldPeds; ++k) worldState_.peds[k].active = 0;
+                for (int v = 0; v < kMaxSyncedWorldVehicles; ++v) worldState_.vehicles[v].active = 0;
+            } else {
                 if (gtaSymbols_.cpoolsPedPool) {
                     void* poolPtr = *reinterpret_cast<void**>(gtaSymbols_.cpoolsPedPool);
                     if (poolPtr) {
@@ -3656,7 +3735,28 @@ public:
                     }
                 }
             }
-            } // end if (guestAreaCode == 0)
+            } else if (isScriptedCutsceneCam) {
+                for (int v = 0; v < kMaxSyncedWorldVehicles; ++v) {
+                    if (worldSyncVehPtr_[v] != nullptr && worldSyncVehSpawnedByUs_[v] && worldSyncVehPtr_[v] != myVeh) {
+                        if (!gtaSymbols_.cpoolsGetVehicleFn || worldSyncVehHandle_[v] <= 0 ||
+                            gtaSymbols_.cpoolsGetVehicleFn(worldSyncVehHandle_[v]) == worldSyncVehPtr_[v]) {
+                            if (worldSyncVehDriverPtr_[v] && gtaSymbols_.cpoolsGetPedFn && worldSyncVehDriverHandle_[v] > 0 &&
+                                gtaSymbols_.cpoolsGetPedFn(worldSyncVehDriverHandle_[v]) == worldSyncVehDriverPtr_[v]) {
+                                evictNpcPedFromWorld(worldSyncVehDriverPtr_[v], localPed);
+                            }
+                            evictVehicleFromWorld(worldSyncVehPtr_[v], localPed);
+                        }
+                        worldSyncVehPtr_[v] = nullptr;
+                        worldSyncVehHandle_[v] = -1;
+                        worldSyncVehHostSlot_[v] = -1;
+                        worldSyncVehModel_[v] = -1;
+                        worldSyncVehDriverPtr_[v] = nullptr;
+                        worldSyncVehDriverHandle_[v] = -1;
+                        worldSyncVehHadDriver_[v] = false;
+                        worldSyncVehSpawnedByUs_[v] = false;
+                    }
+                }
+            } // end if (guestAreaCode == 0 && !isScriptedCutsceneCam)
 
             // Limpiar cada 15 frames únicamente la zona subterránea de descarte (-600..-400Z);
             // jamás llamar RemoveAllRandomPeds ni ClearCarsFromArea alrededor del jugador para que no desaparezcan peatones ni vehículos
@@ -3957,11 +4057,20 @@ public:
                     continue;
                 }
 
-                // Durante una cinemática in-engine guionada (MODE_FIXED = 14, ej. salida en auto de "Big Smoke"),
-                // no subir ni posicionar al actor remoto dentro/delante del vehículo guionado para jamás trabar la secuencia
+                // Durante una cinemática in-engine guionada (m_bWideScreenOn o MODE_FIXED = 15, ej. salida en auto de "Big Smoke"),
+                // limpiar cualquier auto remoto extra y no subir ni posicionar al actor remoto delante del vehículo guionado
                 if (isScriptedCutsceneCam) {
                     if (remCurrentlyInVeh) {
                         warpPedOutOfVehicle(ped);
+                    }
+                    if (remotePartnerVehPtr_[i] != nullptr) {
+                        if (gtaSymbols_.cpoolsGetVehicleFn && remotePartnerVehHandle_[i] > 0 &&
+                            gtaSymbols_.cpoolsGetVehicleFn(remotePartnerVehHandle_[i]) == remotePartnerVehPtr_[i] &&
+                            remotePartnerVehPtr_[i] != myVeh) {
+                            evictVehicleFromWorld(remotePartnerVehPtr_[i], localPed);
+                        }
+                        remotePartnerVehPtr_[i] = nullptr;
+                        remotePartnerVehHandle_[i] = -1;
                     }
                     continue;
                 }
@@ -4216,10 +4325,38 @@ public:
                                     if (remSecTask != nullptr) {
                                         uintptr_t rdbAddr = reinterpret_cast<uintptr_t>(remSecTask);
                                         *reinterpret_cast<CVector*>(rdbAddr + 0x50) = aimTarget;
+                                        *reinterpret_cast<uint8_t*>(rdbAddr + 0x13) = 1;
+                                        *reinterpret_cast<uint8_t*>(rdbAddr + 0x14) = 1;
+                                        if (*reinterpret_cast<void**>(rdbAddr + 0x38) != nullptr && gtaSymbols_.ctaskSimpleGangDriveByAimGunFn) {
+                                            gtaSymbols_.ctaskSimpleGangDriveByAimGunFn(remSecTask, ped);
+                                        }
                                         if ((rem.animGroupId & 0x04u) != 0) {
                                             if (*reinterpret_cast<int8_t*>(rdbAddr + 0x17) <= 2) {
                                                 *reinterpret_cast<int8_t*>(rdbAddr + 0x17) = 2;
                                                 *reinterpret_cast<int16_t*>(rdbAddr + 0x1e) = 0;
+                                            }
+                                            int64_t rFireInterval = (rem.weaponId == 28 || rem.weaponId == 29 || rem.weaponId == 32) ? 5 : 10;
+                                            if (gtaSymbols_.cweaponFireFn && (tickCount - remotePassengerShotTick_[i]) >= rFireInterval) {
+                                                uint8_t rSlot = *reinterpret_cast<uint8_t*>(remPedAddr + 0x8dc);
+                                                if (rSlot < 13) {
+                                                    uintptr_t rWepAddr = remPedAddr + 0x730 + static_cast<size_t>(rSlot) * 0x20;
+                                                    if (*reinterpret_cast<uint32_t*>(rWepAddr + 0x08) == 0) {
+                                                        *reinterpret_cast<uint32_t*>(rWepAddr + 0x08) = 30u;
+                                                    }
+                                                    *reinterpret_cast<uint32_t*>(rWepAddr + 0x04) = 0;
+                                                    CVector rMuzzle{targetRemX, targetRemY, targetRemZ + 0.65f};
+                                                    if (gtaSymbols_.cpedGetBonePositionFn && *reinterpret_cast<void**>(remPedAddr + 0x20) != nullptr) {
+                                                        CVector rh{0.0f, 0.0f, 0.0f};
+                                                        gtaSymbols_.cpedGetBonePositionFn(ped, rh, 24, false);
+                                                        if (std::isfinite(rh.x) && std::fabs(rh.x) > 0.1f) rMuzzle = rh;
+                                                    }
+                                                    CVector rEff = rMuzzle;
+                                                    gtaSymbols_.cweaponFireFn(reinterpret_cast<void*>(rWepAddr), ped, &rMuzzle, &rEff, nullptr, &aimTarget, nullptr);
+                                                    if (gtaSymbols_.cpedDoGunFlashFn) {
+                                                        gtaSymbols_.cpedDoGunFlashFn(ped, 200, false);
+                                                    }
+                                                    remotePassengerShotTick_[i] = tickCount;
+                                                }
                                             }
                                         }
                                     }
@@ -5368,6 +5505,7 @@ public:
 
         uint64_t nowMs = currentTimeMillis();
         int localIdx = std::clamp(config_.localPlayerSlot, 1, kMaxCoopPlayers) - 1;
+        float targetZ = is3D ? spFlt[3] : players_[localIdx].z;
         bool hasAnyActivePartner = false;
         bool allPartnersInside = true;
 
@@ -5379,7 +5517,10 @@ public:
             hasAnyActivePartner = true;
             float dx = std::fabs(rem.x - targetX);
             float dy = std::fabs(rem.y - targetY);
-            if (dx > reqRx || dy > reqRy) {
+            float dz = std::fabs(rem.z - targetZ);
+            // Comprobar también dz <= 5.0f para jamás confundir a un compañero que sigue afuera en la calle (Z=13.5)
+            // con uno que ya entró a la casa de CJ / interior (Z=1014.7, mismas coordenadas X,Y)
+            if (dx > reqRx || dy > reqRy || dz > 5.0f) {
                 allPartnersInside = false;
                 break;
             }
